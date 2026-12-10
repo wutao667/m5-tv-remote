@@ -2,6 +2,9 @@
 #include <driver/gpio.h>
 #include <driver/rmt.h>
 #include <esp_check.h>
+#include <esp_sleep.h>
+#include <driver/rtc_io.h>
+#include <WiFi.h>
 
 #include "TimerApp.h"
 #include "TimerOta.h"
@@ -18,6 +21,23 @@ constexpr size_t maxReferenceRepeats = 8;
 constexpr size_t txMemoryBlocks = 3;
 static_assert(referenceFrameItems * maxReferenceRepeats < txMemoryBlocks * SOC_RMT_MEM_WORDS_PER_CHANNEL,
               "The reference waveform and its stop symbol must fit in TX memory");
+
+constexpr uint8_t pmicAddress = 0x6e;
+constexpr uint8_t bootStatusReg = 0x48;
+constexpr uint32_t bootRestartMs = 1500;
+bool bootPressed = false;
+
+void pollBootRestart(uint32_t now) {
+    static uint32_t lastPoll, pressedAt;
+    if (now - lastPoll < 25) return;
+    lastPoll = now;
+    uint8_t status;
+    if (!M5.In_I2C.readRegister(pmicAddress, bootStatusReg, &status, 1, 100000)) return;
+    const bool pressed = status & 1;
+    if (pressed && !bootPressed) pressedAt = now;
+    if (!pressed && bootPressed && now - pressedAt >= bootRestartMs) ESP.restart();
+    bootPressed = pressed;
+}
 
 bool txReady = false;
 
@@ -40,6 +60,7 @@ bool transmit(const rmt_item32_t* items, size_t count, const char* label) {
     Serial.printf("TX %s items=%u carrier=%u status=%s ext5v=%d\n", label,
                   static_cast<unsigned>(count), static_cast<unsigned>(carrierHz),
                   esp_err_to_name(result), M5.Power.getExtOutput());
+    M5.Power.setExtOutput(false);
     return result == ESP_OK;
 }
 
@@ -57,28 +78,116 @@ bool sendReference(RemoteKey key) {
     return transmit(items, count, code.label);
 }
 
+constexpr uint64_t buttonMask = (1ULL << 11) | (1ULL << 12);
+RTC_DATA_ATTR bool manualSleep = false;
+bool lit = true;
+bool usbPower = true;
+bool wakeBHeld = false;
+uint32_t wakeBStart;
+uint8_t brightness;
+uint32_t lastInput, lastVoltage, networkUntil;
+
+void illuminate() {
+    lastInput = millis();
+    if (lit) return;
+    M5.Display.wakeup();
+    M5.Display.setBrightness(brightness);
+    lit = true;
+}
+
+void blank() {
+    M5.Display.setBrightness(0);
+    M5.Display.sleep();
+    lit = false;
+}
+
 }  // namespace
 
 void setup() {
+    const auto cause = esp_sleep_get_wakeup_cause();
+    const uint64_t wakeButtons = esp_sleep_get_ext1_wakeup_status();
+    rtc_gpio_deinit(GPIO_NUM_11);
+    rtc_gpio_deinit(GPIO_NUM_12);
     Serial.begin(115200);
     M5.begin();
+    // Give the software restart gesture a window before hardware download mode.
+    M5.In_I2C.bitOn(pmicAddress, 0x49, 0x18, 100000);
+    M5.BtnA.setHoldThresh(1500);
     M5.Display.setRotation(1);
     M5.Speaker.end();
-    M5.Power.setExtOutput(true);
+    brightness = M5.Display.getBrightness();
+    M5.Power.setExtOutput(false);
     txReady = initRmt() == ESP_OK;
-    TimerApp::begin(sendReference);
+    usbPower = M5.Power.getVBUSVoltage() >= 4000;
+    const bool periodic = cause == ESP_SLEEP_WAKEUP_TIMER;
+    if (cause == ESP_SLEEP_WAKEUP_EXT1 && (wakeButtons & (1ULL << 11))) manualSleep = false;
+    if (manualSleep || (periodic && !usbPower)) blank();
+    const bool network = !manualSleep && (usbPower || !periodic || time(nullptr) < 1704067200);
+    TimerApp::begin(sendReference, network);
+    lastInput = millis();
+    networkUntil = lastInput + (network && (!periodic || time(nullptr) < 1704067200) ? 90000 : 0);
+    if (cause == ESP_SLEEP_WAKEUP_EXT1 && (wakeButtons & (1ULL << 12))) {
+        wakeBHeld = digitalRead(12) == LOW;
+        wakeBStart = millis();
+        if (!wakeBHeld) TimerApp::startPowerBurst();
+    }
 }
 
 void loop() {
     M5.update();
-    if (M5.BtnA.wasPressed()) TimerApp::startPowerBurst();
-    if (M5.BtnB.wasReleaseFor(3000)) TimerApp::startSetup();
-    else if (M5.BtnB.wasReleased()) timerOtaConfirmButton();
-    if (Serial.read() == '?') {
-        Serial.printf("STICKS3_IR timer tx=%d\n", txReady);
-        TimerApp::printStatus();
+    const uint32_t now = millis();
+    if (!manualSleep && (M5.BtnA.wasPressed() || M5.BtnB.wasPressed())) illuminate();
+    if (M5.BtnA.wasHold()) {
+        manualSleep = true;
+        networkUntil = now;
+        blank();
+    } else if (M5.BtnA.wasClicked()) {
+        manualSleep = false;
+        illuminate();
+        TimerApp::startNetwork();
+        networkUntil = now + 90000;
     }
+    pollBootRestart(now);
+    if (M5.BtnPWR.wasClicked() && timerOtaConfirmButton()) illuminate();
+    if (M5.BtnB.wasReleased() || (wakeBHeld && digitalRead(12) == HIGH && !M5.BtnB.isPressed())) {
+        if (!manualSleep) illuminate();
+        if (M5.BtnB.wasReleaseFor(3000) || (wakeBHeld && now - wakeBStart >= 3000)) {
+            manualSleep = false;
+            illuminate();
+            TimerApp::startNetwork();
+            TimerApp::startSetup();
+            networkUntil = now + 180000;
+        } else if (!timerOtaActive()) {
+            TimerApp::startPowerBurst();
+        }
+        wakeBHeld = false;
+    }
+    if (Serial.read() == '?') TimerApp::printStatus();
     TimerApp::update();
-    TimerApp::draw();
+    if (now - lastVoltage >= 1000) {
+        lastVoltage = now;
+        const bool powered = M5.Power.getVBUSVoltage() >= 4000;
+        if (!manualSleep && powered && !usbPower) {
+            illuminate();
+            TimerApp::startNetwork();
+        }
+        if (!powered && usbPower) {
+            lastInput = now;
+            networkUntil = now;
+        }
+        usbPower = powered;
+    }
+    if (lit && !usbPower && millis() - lastInput >= 10000 && !M5.BtnA.isPressed() && !M5.BtnB.isPressed()) blank();
+    if (lit) TimerApp::draw();
+    if (!lit && (manualSleep || (!usbPower && int32_t(now - networkUntil) >= 0))
+        && !bootPressed && !M5.BtnA.isPressed() && digitalRead(11) && digitalRead(12)) {
+        const uint32_t seconds = TimerApp::sleepSeconds();
+        if (seconds && esp_sleep_enable_ext1_wakeup(buttonMask, ESP_EXT1_WAKEUP_ANY_LOW) == ESP_OK
+            && esp_sleep_enable_timer_wakeup(uint64_t(seconds) * 1000000) == ESP_OK) {
+            WiFi.mode(WIFI_OFF);
+            M5.Power.setExtOutput(false);
+            esp_deep_sleep_start();
+        }
+    }
     delay(5);
 }

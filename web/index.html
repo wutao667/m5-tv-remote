@@ -1,8 +1,4 @@
-#pragma once
-
-#include <Arduino.h>
-
-const char timerPage[] PROGMEM = R"HTML(<!doctype html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -22,10 +18,11 @@ button.primary{background:var(--sea);border-color:var(--sea);color:white}button:
 table{width:100%;border-collapse:collapse;text-align:left;table-layout:auto;font-variant-numeric:tabular-nums}th{font-size:.84rem;color:var(--muted);font-weight:550}td,th{padding:10px 8px;border-bottom:1px solid var(--line)}tbody tr:last-child td{border:0}.tools{text-align:right;white-space:nowrap}.tools button{margin-left:6px}.danger{color:#963c36}
 .form-actions{display:flex;gap:6px}#message{min-height:1.6em;margin-top:9px;color:var(--sea)}#message.error{color:#963c36}#connection{font-size:.9rem;text-align:right}#network-info{margin:8px 0;color:var(--muted)}[hidden]{display:none!important}
 @media(max-width:620px){main{width:calc(100% - 24px);margin-top:20px}header{align-items:start;flex-direction:column}.overview{grid-template-columns:1fr 1fr;padding:15px;gap:9px}.overview>div:last-child{grid-column:1/-1}.reading{font-size:1.06rem}.clock{font-size:1.4rem}section{padding:14px}form,#network-form{grid-template-columns:1fr 1fr}.form-actions{grid-column:1/-1}.tools button{margin:2px;padding:3px 6px;min-height:34px}.tools{white-space:normal}td,th{padding:7px 3px}td{font-size:.86rem}}
+header{position:relative;padding-right:88px}#battery{position:absolute;right:0;top:0;color:var(--sea);font-variant-numeric:tabular-nums;white-space:nowrap}
 </style>
 </head>
 <body><main>
-<header><h1>电视红外定时器</h1><p id="connection" class="muted">正在连接设备</p></header>
+<header><strong id="battery">电量 —</strong><h1>电视红外定时器</h1><p id="connection" class="muted">正在连接设备</p></header>
 <div class="overview">
   <div><small>当前时间</small><p class="reading clock" id="now">—</p></div>
   <div><small>下次按键</small><p class="reading" id="next">—</p></div>
@@ -106,13 +103,17 @@ function renderTasks() {
   byId('empty').hidden=ordered.length>0;
 }
 async function refresh() {
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),8000);
   try {
-    const response=await fetch('/api/state',{cache:'no-store'});
+    const response=await fetch('/api/state',{cache:'no-store',signal:controller.signal});
     if(!response.ok) throw new Error();
     const next=await response.json();
     const listChanged=!state || state.revision!==next.revision;
     if(!state) form.elements.key.replaceChildren(...next.keys.map((key,id)=>new Option(key,id)));
     state=next;
+    byId('version').textContent=state.version;
+    byId('battery').textContent='电量 '+(Number.isInteger(state.battery)&&state.battery>=0 ? state.battery+'%' : '—');
     byId('save').disabled=busy;
     if(listChanged) renderTasks();
     byId('now').textContent=state.now ? time.format(state.now*1000) : '等待校时';
@@ -123,7 +124,9 @@ async function refresh() {
     byId('clock-help').hidden=Boolean(state.now);
     byId('network-info').textContent=state.connected ? '已连接，请切回原 Wi‑Fi 后访问 http://'+state.ip
       : state.wifiFailed ? '连接超时，请核对 Wi‑Fi 名称和密码后重试。' : (state.connecting ? '正在连接，请稍等。' : '');
-  } catch (_) { byId('connection').textContent='设备连接中断'; }
+    return true;
+  } catch (_) { byId('battery').textContent='电量 —'; byId('connection').textContent='连接不稳定，正在重试'; return false; }
+  finally { clearTimeout(timeout); }
 }
 form.onsubmit=async event=>{
   event.preventDefault(); if(busy || !state) return;
@@ -172,7 +175,7 @@ const otaInfo=async()=>{
   byId('version').textContent=info.version;
   return info;
 };
-otaInfo().catch(()=>{byId('version').textContent='读取失败';});
+
 byId('upgrade').onsubmit=async event=>{
   event.preventDefault();
   const button=byId('install'), status=byId('upgrade-status'), file=byId('image').files[0];
@@ -181,7 +184,7 @@ byId('upgrade').onsubmit=async event=>{
     const arm=await fetch('/api/ota/arm',{method:'POST',headers:{'X-StickS3':'1'}});
     if(!arm.ok) throw new Error('当前无法启动升级，请稍后重试。');
     const token=await arm.text();
-    status.textContent='请在 60 秒内短按设备 B 键确认升级。';
+    status.textContent='请在 60 秒内短按左侧 BOOT 键确认升级。';
     const deadline=Date.now()+60000;
     while(!(await otaInfo()).armed){
       if(Date.now()>deadline) throw new Error('确认超时，请重新升级。');
@@ -204,6 +207,10 @@ byId('upgrade').onsubmit=async event=>{
     status.textContent='请重新打开设备管理页，查看当前版本。';
   }catch(error){status.textContent=error.message;}finally{button.disabled=false;}
 };
-async function poll(){ await refresh(); setTimeout(poll,1500); }
+let retryDelay=1500;
+async function poll(){
+  retryDelay=await refresh()?1500:Math.min(retryDelay*2,12000);
+  setTimeout(poll,retryDelay);
+}
 poll();
-</script></body></html>)HTML";
+</script></body></html>

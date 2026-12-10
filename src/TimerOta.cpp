@@ -79,6 +79,8 @@ bool timerOtaConfirmButton()
     return state.compare_exchange_strong(waiting, State::Armed);
 }
 
+bool timerOtaActive() { return currentState() != State::Idle; }
+
 bool timerOtaWaiting() { return currentState() == State::WaitingForButton; }
 
 void timerOtaInstallRoutes(WebServer& server)

@@ -10,7 +10,7 @@
 #include <sys/time.h>
 
 #include "Schedule.h"
-#include "TimerPage.h"
+#include "PackedPage.h"
 
 namespace TimerApp {
 namespace {
@@ -44,7 +44,7 @@ bool screenReady = false;
 char setupName[24]{};
 uint8_t manualRemaining = 0;
 uint32_t manualDue = 0;
-char lastAction[48] = "A 键：电源 ×5";
+char lastAction[48] = "B 键：电源 ×5";
 
 uint32_t epoch() { return static_cast<uint32_t>(time(nullptr)); }
 
@@ -178,15 +178,50 @@ bool readNumber(const char* name, uint32_t max, uint32_t& value) {
     return true;
 }
 
+int batteryPercent = -1;
+
+void sampleBattery(uint32_t now)
+{
+    constexpr uint32_t kSampleIntervalMs = 5000;
+    constexpr size_t kWindowSamples = 120000 / kSampleIntervalMs;
+    // Zero denotes a missing sample; valid percentages are stored as 1–101.
+    static uint8_t samples[kWindowSamples]{};
+    static size_t nextSlot = 0;
+    static uint32_t nextRead = now;
+    if (static_cast<int32_t>(now - nextRead) < 0) {
+        return;
+    }
+    const uint32_t elapsedSlots = (now - nextRead) / kSampleIntervalMs + 1;
+    nextRead += elapsedSlots * kSampleIntervalMs;
+    const size_t slotsToFill = std::min<size_t>(elapsedSlots, kWindowSamples);
+    for (size_t slot = 1; slot < slotsToFill; ++slot) {
+        samples[nextSlot] = 0;
+        nextSlot = (nextSlot + 1) % kWindowSamples;
+    }
+    const int level = M5.Power.getBatteryLevel();
+    samples[nextSlot] = level >= 0 && level <= 100 ? level + 1 : 0;
+    nextSlot = (nextSlot + 1) % kWindowSamples;
+
+    int sum = 0;
+    int validSamples = 0;
+    for (const uint8_t sample : samples) {
+        if (sample) {
+            sum += sample - 1;
+            ++validSamples;
+        }
+    }
+    batteryPercent = validSamples ? (sum + validSamples / 2) / validSamples : -1;
+}
+
 void getState() {
     const uint32_t now = epoch();
     const auto next = nextPress(tasks, runs, now, millis());
     String json;
     json.reserve(2600);
     char item[384];
-    snprintf(item, sizeof(item), "{\"now\":%lu,\"next\":%lu,\"nextKey\":%u,\"nextCount\":%u,\"nextGap\":%u,"
+    snprintf(item, sizeof(item), "{\"version\":\"" TIMER_VERSION "\",\"battery\":%d,\"now\":%lu,\"next\":%lu,\"nextKey\":%u,\"nextCount\":%u,\"nextGap\":%u,"
              "\"revision\":%lu,\"setup\":%s,\"connecting\":%s,\"wifiFailed\":%s,\"connected\":%s,\"ip\":\"%s\",\"last\":\"%s\",\"keys\":[",
-             static_cast<unsigned long>(now >= firstValidTime ? now : 0), static_cast<unsigned long>(next.time),
+             batteryPercent, static_cast<unsigned long>(now >= firstValidTime ? now : 0), static_cast<unsigned long>(next.time),
              unsigned(next.key), unsigned(next.count), unsigned(next.gap), static_cast<unsigned long>(revision),
              setupActive ? "true" : "false", tryingWifi ? "true" : "false", wifiFailed ? "true" : "false",
              wasConnected ? "true" : "false", address().c_str(), lastAction);
@@ -328,7 +363,21 @@ void syncClock() {
 }
 
 void page() {
-    web.send_P(200, "text/html; charset=utf-8", timerPage);
+    web.sendHeader("Cache-Control", "private, no-cache");
+    web.sendHeader("Vary", "Accept-Encoding");
+    web.sendHeader("ETag", pageTag);
+    if (web.header("If-None-Match") == pageTag) {
+        web.send(304);
+        return;
+    }
+    String encodings = web.header("Accept-Encoding");
+    encodings.toLowerCase();
+    if (encodings.indexOf("gzip") >= 0 && encodings.indexOf(';') < 0) {
+        web.sendHeader("Content-Encoding", "gzip");
+        web.send_P(200, "text/html; charset=utf-8", reinterpret_cast<const char*>(gzipPage), sizeof(gzipPage));
+    } else {
+        web.send_P(200, "text/html; charset=utf-8", reinterpret_cast<const char*>(plainPage), sizeof(plainPage));
+    }
 }
 
 }  // namespace
@@ -344,7 +393,8 @@ void startSetup() {
     lastDraw = UINT32_MAX;
 }
 
-void begin(SendKey send) {
+static bool networkStarted = false;
+void begin(SendKey send, bool network) {
     sendKey = send;
     revision = esp_random();
     settingsReady = settings.begin("ir-timer", false);
@@ -352,11 +402,17 @@ void begin(SendKey send) {
     screen.setColorDepth(8);
     screenReady = screen.createSprite(M5.Display.width(), M5.Display.height()) != nullptr;
     snprintf(setupName, sizeof(setupName), "StickIR-%04X", unsigned(ESP.getEfuseMac() >> 32) & 0xffff);
+    if (network) startNetwork();
+}
+
+void startNetwork() {
+    if (networkStarted) return;
+    networkStarted = true;
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
-    const char* headers[] = {"X-StickS3", "X-Ota-Token"};
-    web.collectHeaders(headers, 2);
+    const char* headers[] = {"X-StickS3", "X-Ota-Token", "Accept-Encoding", "If-None-Match"};
+    web.collectHeaders(headers, 4);
     timerOtaInstallRoutes(web);
     web.on("/", HTTP_GET, page);
     web.on("/api/state", HTTP_GET, getState);
@@ -391,6 +447,7 @@ void startPowerBurst() {
 }
 
 void update() {
+    sampleBattery(millis());
     const uint32_t nowMs = millis();
     if (manualRemaining && static_cast<int32_t>(nowMs - manualDue) >= 0) {
         manualDue = nowMs + 1000;
@@ -401,9 +458,20 @@ void update() {
         lastDraw = UINT32_MAX;
     }
     runTasks();
+    if (!networkStarted) return;
     if (setupActive) dns.processNextRequest();
     web.handleClient();
     updateWifi();
+}
+
+uint32_t sleepSeconds() {
+    if (manualRemaining || timerOtaActive()) return 0;
+    for (const auto& run : runs) if (run.remaining) return 0;
+    const uint32_t now = epoch();
+    const auto next = nextPress(tasks, runs, now, millis());
+    if (!next.time) return 300;
+    if (next.time <= now + 7) return 0;
+    return std::min<uint32_t>(300, next.time - now - 6);
 }
 
 void draw() {
@@ -421,7 +489,7 @@ void draw() {
     display.fillScreen(0x0842);
     display.fillRoundRect(3, 89, display.width() - 6, 45, 7, 0x10e5);
     display.drawFastHLine(9, 40, display.width() - 18, 0x2228);
-    constexpr int cx = 209, cy = 20, radius = 16;
+    constexpr int cx = 161, cy = 20, radius = 16;
     constexpr float turn = 6.2831853f;
     display.drawCircle(cx, cy, radius, 0x452e);
     for (int tick = 0; tick < 12; ++tick) {
@@ -446,6 +514,11 @@ void draw() {
     display.setCursor(9, 5);
     display.print(current);
     display.setTextSize(1);
+    char battery[8] = "--%";
+    if (batteryPercent >= 0) snprintf(battery, sizeof(battery), "%d%%", batteryPercent);
+    display.setTextColor(batteryPercent >= 0 && batteryPercent <= 20 ? 0xfd68 : TFT_CYAN);
+    display.drawString(battery, display.width() - display.textWidth(battery) - 6, 11);
+    display.setTextColor(TFT_WHITE);
     display.setCursor(9, 44);
     if (next.time) {
         display.printf("%s %s %s×%u", shanghaiDay(next.time) == shanghaiDay(now) ? "下次" : "明天",
@@ -455,7 +528,7 @@ void draw() {
     }
     display.setCursor(9, 68);
     display.setTextColor(0xfdf1);
-    display.print(timerOtaWaiting() ? "升级固件？短按 B 确认" : lastAction);
+    display.print(timerOtaWaiting() ? "升级固件？短按 BOOT 确认" : lastAction);
     display.setTextColor(TFT_CYAN);
     display.setCursor(9, 94);
     if (WiFi.status() == WL_CONNECTED) {
