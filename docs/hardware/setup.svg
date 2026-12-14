@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 400" width="920" height="400" font-family="Microsoft YaHei, sans-serif" font-size="21" fill="#102b48">
+<title>电视 USB 为 StickS3 供电，StickS3 向电视发送红外指令</title>
+<rect width="920" height="400" rx="20" fill="#f4f7fd"/>
+<rect x="502" y="38" width="374" height="223" rx="10" fill="#102436"/>
+<rect x="511" y="47" width="356" height="199" rx="4" fill="#283f77"/>
+<path d="M510 210 Q645 72 868 152 V246 H510" fill="#445da9"/>
+<path d="M510 234 Q730 114 868 200 V246 H510" fill="#5975c6"/>
+<text x="689" y="132" text-anchor="middle" fill="white" font-size="28">小米电视</text>
+<path d="M568 260 l-18 19 M811 260 l18 19" stroke="#102436" stroke-width="8"/>
+<circle cx="689" cy="253" r="6" fill="#ffb255"/>
+<text x="689" y="295" text-anchor="middle">红外接收窗</text>
+<rect x="99" y="209" width="188" height="88" rx="16" fill="#182539"/>
+<rect x="153" y="220" width="119" height="65" rx="4" fill="#12203a" stroke="#435069"/>
+<text x="212" y="250" font-size="22" fill="white" text-anchor="middle">08:30:00</text>
+<text x="212" y="274" font-size="15" fill="#76dfff" text-anchor="middle">电源 × 5</text>
+<rect x="122" y="233" width="8" height="40" rx="4" fill="#338dff"/>
+<rect x="285" y="246" width="7" height="14" rx="2" fill="#ef792d"/>
+<text x="193" y="185" text-anchor="middle" font-weight="bold">M5Stack StickS3</text>
+<path d="M313 239 Q323 253 313 267 M325 231 Q341 253 325 275" fill="none" stroke="#e07129" stroke-width="4"/>
+<path d="M350 253 H671" stroke="#e07129" stroke-width="3" stroke-dasharray="8 6"/>
+<path d="M677 253 l-17 -8 v16Z" fill="#e07129"/>
+<text x="413" y="230" text-anchor="middle" fill="#a34812">红外指令</text>
+<path d="M502 96 H76 Q48 96 48 124 V225 Q48 253 76 253 H98" fill="none" stroke="#5549d6" stroke-width="5"/>
+<path d="M230 96 l18 -10 v20Z" fill="#5549d6"/>
+<rect x="80" y="245" width="20" height="16" rx="2" fill="#5549d6"/>
+<text x="270" y="76" text-anchor="middle" fill="#473dbb">电视 USB 口供电</text>
+<text x="460" y="361" text-anchor="middle">将 IR-TX 发射端朝向电视接收窗，保持无遮挡</text>
+</svg>

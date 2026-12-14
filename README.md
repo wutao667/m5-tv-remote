@@ -2,6 +2,22 @@
 
 用 M5Stack StickS3 控制红外版小米电视。设备可以独立运行，短按机身 B 键即可发送电源指令，也可以在手机浏览器里安排每天的遥控动作。当前固件版本为 **1.1.13**。
 
+## 硬件与使用示意
+
+StickS3 自带红外发射器。找到下图标注的 **IR-TX（G46）**，它在 USB-C 接口的另一端，靠近 Hat2 排针。图中的 KEY1 和 KEY2 分别对应 A 键和 B 键，固件操作见[按键速查](#按键速查)。
+
+<p align="center"><img src="docs/hardware/sticks3.webp" width="560" alt="M5Stack StickS3 正面、背面和顶部特写，标注红外发射与接收位置、按键及 USB-C 接口"></p>
+
+硬件图来自 [M5Stack 官方 StickS3 文档](https://docs.m5stack.com/en/core/StickS3)。
+
+### 连接电视
+
+![电视 USB 口通过数据线为 StickS3 供电，StickS3 的红外发射端对准电视接收窗](docs/hardware/setup.svg)
+
+1. 用 USB 线连接电视的 USB 口和 StickS3 的 USB-C 口。电视关机后若 USB 断电，StickS3 会切换到内置电池供电。
+2. 将 StickS3 放在电视前方，按实际机型调整方向，使 IR-TX 对准电视的红外接收窗。图中接收窗位置仅作示意。
+3. 短按 B 键测试。设备会连续发送 5 次电源指令，每次间隔 1 秒。确认电视有响应后再固定设备。
+
 ## 界面预览
 
 在管理首页设置每天的按键时间、次数和间隔。页面底部的两个入口分别用于查看执行记录和升级固件。
