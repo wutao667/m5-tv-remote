@@ -17,7 +17,11 @@ namespace {
 
 constexpr char taskKey[] = "daily-v1";
 constexpr char wifiKey[] = "wifi-v1";
-constexpr uint32_t wifiTimeoutMs = 15000;
+constexpr uint32_t wifiTimeoutMs = 60000;
+constexpr uint32_t retryIntervalMs = 20000;
+uint32_t lastRetry;
+bool savePending = false;
+uint32_t saveAttempt;
 struct WifiConfig {
     char ssid[33];
     char password[65];
@@ -81,7 +85,9 @@ void connectWifi(const WifiConfig& credentials) {
     WiFi.mode(setupActive ? WIFI_AP_STA : WIFI_STA);
     WiFi.disconnect(false, false);
     WiFi.begin(credentials.ssid, credentials.password);
-    wifiStarted = millis();
+    wifiStarted = lastRetry = millis();
+    savePending = false;
+    Serial.println("WiFi connection started");
     tryingWifi = true;
     wifiFailed = false;
     wasConnected = false;
@@ -93,20 +99,30 @@ void updateWifi() {
     const uint32_t ms = millis();
     if (connected && !wasConnected) {
         configTzTime("CST-8", "pool.ntp.org", "time.cloudflare.com", "ntp.aliyun.com");
-        if (tryingWifi && settingsReady) {
-            WifiConfig saved{};
-            if (settings.getBytesLength(wifiKey) == sizeof(saved)) settings.getBytes(wifiKey, &saved, sizeof(saved));
-            if (memcmp(&saved, &pendingWifi, sizeof(saved)) != 0) {
-                settings.putBytes(wifiKey, &pendingWifi, sizeof(pendingWifi));
-            }
-        }
+        savePending = pendingWifi.ssid[0] && WiFi.SSID() == pendingWifi.ssid;
+        saveAttempt = ms - 5000;
         tryingWifi = false;
         wifiFailed = false;
         if (setupActive) apCloseAt = ms + 15000;
         Serial.printf("WIFI %s\n", address().c_str());
     }
+    if (connected && savePending && ms - saveAttempt >= 5000) {
+        saveAttempt = ms;
+        WifiConfig saved{};
+        auto verified = [&]() {
+            return settingsReady && settings.getBytesLength(wifiKey) == sizeof(saved)
+                && settings.getBytes(wifiKey, &saved, sizeof(saved)) == sizeof(saved)
+                && memcmp(&saved, &pendingWifi, sizeof(saved)) == 0;
+        };
+        if (verified() || (settingsReady && settings.putBytes(wifiKey, &pendingWifi, sizeof(pendingWifi)) == sizeof(pendingWifi) && verified())) {
+            savePending = false;
+            Serial.println("WiFi credentials verified in NVS");
+        } else {
+            Serial.println("WiFi NVS save failed, retrying");
+        }
+    }
     if (wasConnected && !connected) {
-        wifiStarted = ms;
+        wifiStarted = lastRetry = ms;
         tryingWifi = true;
         apCloseAt = 0;
     }
@@ -116,12 +132,38 @@ void updateWifi() {
         wifiFailed = true;
         startSetup();
     }
-    if (setupActive && apCloseAt && untilMillis(apCloseAt, ms) <= 0) {
+    if (!connected && pendingWifi.ssid[0] && ms - lastRetry >= retryIntervalMs && WiFi.scanComplete() != WIFI_SCAN_RUNNING) {
+        lastRetry = ms;
+        Serial.printf("WiFi retry status=%d elapsed=%lu ms\n", int(WiFi.status()), (unsigned long)(ms - wifiStarted));
+        WiFi.begin(pendingWifi.ssid, pendingWifi.password);
+    }
+    if (setupActive && !savePending && apCloseAt && untilMillis(apCloseAt, ms) <= 0) {
         dns.stop();
         WiFi.softAPdisconnect(false);
         WiFi.mode(WIFI_STA);
         setupActive = false;
         apCloseAt = 0;
+    }
+}
+
+struct Execution {
+    uint32_t finished;
+    uint16_t gap;
+    uint8_t key;
+    uint8_t count;
+    uint8_t manual;
+};
+
+constexpr size_t historyLimit = 100;
+Execution history[historyLimit]{};
+bool manualFailed = false;
+
+void recordSuccess(uint8_t key, uint8_t count, uint16_t gap, bool manual) {
+    memmove(history + 1, history, sizeof(history) - sizeof(Execution));
+    const uint32_t now = epoch();
+    history[0] = {now >= firstValidTime ? now : 0, gap, key, count, uint8_t(manual)};
+    if (!settingsReady || settings.putBytes("history-v1", history, sizeof(history)) != sizeof(history)) {
+        Serial.println("History save failed");
     }
 }
 
@@ -146,7 +188,9 @@ void runTasks() {
     const unsigned press = task.count - run.remaining + 1;
     const uint32_t started = millis();
     const bool sent = sendKey(static_cast<RemoteKey>(task.key));
+    if (!sent) run.failed = true;
     --run.remaining;
+    if (!run.remaining && !run.failed) recordSuccess(task.key, task.count, task.gap, false);
     run.dueMs = started + uint32_t(task.gap) * 1000;
     snprintf(lastAction, sizeof(lastAction), "%s %s %u/%u", sent ? "已发送" : "发送失败",
              remoteCodes[task.key].label, press, unsigned(task.count));
@@ -362,6 +406,22 @@ void syncClock() {
     respond(200, "{\"ok\":true}");
 }
 
+void getHistory() {
+    String json = "[";
+    json.reserve(historyLimit * 96);
+    for (const auto& entry : history) {
+        if (!entry.count || entry.key >= KeyCount) continue;
+        if (json.length() > 1) json += ',';
+        char row[120];
+        snprintf(row, sizeof(row), "{\"time\":%lu,\"key\":\"%s\",\"count\":%u,\"gap\":%u,\"manual\":%u}",
+                 static_cast<unsigned long>(entry.finished), remoteCodes[entry.key].label,
+                 unsigned(entry.count), unsigned(entry.gap), unsigned(entry.manual));
+        json += row;
+    }
+    json += ']';
+    respond(200, json.c_str());
+}
+
 void page() {
     web.sendHeader("Cache-Control", "private, no-cache");
     web.sendHeader("Vary", "Accept-Encoding");
@@ -399,6 +459,11 @@ void begin(SendKey send, bool network) {
     revision = esp_random();
     settingsReady = settings.begin("ir-timer", false);
     loadTasks();
+    // Older firmware stored only the first 20 entries, newest first.
+    const size_t historyBytes = settingsReady ? settings.getBytesLength("history-v1") : 0;
+    if (historyBytes == sizeof(history) || historyBytes == 20 * sizeof(Execution)) {
+        settings.getBytes("history-v1", history, historyBytes);
+    }
     screen.setColorDepth(8);
     screenReady = screen.createSprite(M5.Display.width(), M5.Display.height()) != nullptr;
     snprintf(setupName, sizeof(setupName), "StickIR-%04X", unsigned(ESP.getEfuseMac() >> 32) & 0xffff);
@@ -411,10 +476,19 @@ void startNetwork() {
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
-    const char* headers[] = {"X-StickS3", "X-Ota-Token", "Accept-Encoding", "If-None-Match"};
-    web.collectHeaders(headers, 4);
+    const char* headers[] = {"X-StickS3", "X-Ota-Token", "Accept-Encoding", "If-None-Match", "X-Firmware-Size"};
+    web.collectHeaders(headers, 5);
     timerOtaInstallRoutes(web);
     web.on("/", HTTP_GET, page);
+    web.on("/upgrade", HTTP_GET, [] {
+        web.sendHeader("Cache-Control", "no-cache");
+        web.send_P(200, "text/html; charset=utf-8", upgradePage);
+    });
+    web.on("/history", HTTP_GET, [] {
+        web.sendHeader("Cache-Control", "no-cache");
+        web.send_P(200, "text/html; charset=utf-8", historyPage);
+    });
+    web.on("/api/history", HTTP_GET, getHistory);
     web.on("/api/state", HTTP_GET, getState);
     web.on("/api/task", HTTP_POST, [] { saveTask(false); });
     web.on("/api/delete", HTTP_POST, [] { saveTask(true); });
@@ -433,8 +507,10 @@ void startNetwork() {
     if (settingsReady && settings.getBytesLength(wifiKey) == sizeof(saved)
         && settings.getBytes(wifiKey, &saved, sizeof(saved)) == sizeof(saved)
         && saved.ssid[0] && saved.ssid[32] == '\0' && saved.password[64] == '\0') {
+        Serial.println("WiFi credentials loaded from NVS");
         connectWifi(saved);
     } else {
+        Serial.println("WiFi credentials unavailable in NVS");
         startSetup();
     }
     web.begin();
@@ -442,6 +518,7 @@ void startNetwork() {
 
 void startPowerBurst() {
     if (manualRemaining) return;
+    manualFailed = false;
     manualRemaining = 5;
     manualDue = millis();
 }
@@ -452,7 +529,9 @@ void update() {
     if (manualRemaining && static_cast<int32_t>(nowMs - manualDue) >= 0) {
         manualDue = nowMs + 1000;
         const bool sent = sendKey(Power);
+        if (!sent) manualFailed = true;
         --manualRemaining;
+        if (!manualRemaining && !manualFailed) recordSuccess(Power, 5, 1, true);
         snprintf(lastAction, sizeof(lastAction), "%s 电源 %u/5", sent ? "手动发送" : "发送失败", unsigned(5 - manualRemaining));
         Serial.printf("MANUAL %s\n", lastAction);
         lastDraw = UINT32_MAX;
@@ -528,7 +607,7 @@ void draw() {
     }
     display.setCursor(9, 68);
     display.setTextColor(0xfdf1);
-    display.print(timerOtaWaiting() ? "升级固件？短按 BOOT 确认" : lastAction);
+    display.print(lastAction);
     display.setTextColor(TFT_CYAN);
     display.setCursor(9, 94);
     if (WiFi.status() == WL_CONNECTED) {

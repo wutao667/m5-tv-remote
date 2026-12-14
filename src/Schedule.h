@@ -21,6 +21,7 @@ struct TimerTask {
 struct TaskRun {
     uint32_t dueMs;
     uint8_t remaining;
+    bool failed;
 };
 
 struct NextPress {
@@ -49,7 +50,7 @@ inline bool startDue(TimerTask& task, TaskRun& run, uint32_t now, uint32_t ms) {
     const uint32_t at = occurrence(task, day);
     if (day <= task.lastDay || now < at || now - at > 2) return false;
     task.lastDay = day;
-    run = {ms, task.count};
+    run = {ms, task.count, false};
     return true;
 }
 

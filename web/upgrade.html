@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>固件升级 · 电视红外定时器</title>
+<style>
+body{background:#f6f9fc;color:#0a2540;font:16px/1.5 system-ui;margin:0}
+main{max-width:640px;margin:32px auto;padding:0 16px}
+a{color:#5549d6}h1{margin:16px 0 4px}p{color:#425466;overflow-wrap:anywhere}
+section{background:white;border:1px solid #dce4ee;padding:20px;border-radius:14px;box-shadow:0 3px 8px #0a254007}
+input,button,progress{display:block;width:100%;box-sizing:border-box;font:inherit;margin-top:16px;accent-color:#5549d6}
+input{border:1px dashed #b3bfd4;padding:14px;border-radius:10px}
+button,input::file-selector-button{background:#5549d6;color:white;border:0;padding:12px;border-radius:8px;cursor:pointer}
+input::file-selector-button{background:#eef0ff;color:#4438bd;margin-right:10px}
+button:disabled{opacity:.6}progress{height:9px}p:empty,[hidden]{display:none}
+</style>
+<main><a href="/">← 返回管理页</a><h1>固件升级</h1>
+<p>当前版本 <strong id="version">读取中…</strong></p>
+<section><form id="upgrade"><label>选择 StickS3 电视遥控器固件（.bin）
+<input type="file" accept=".bin" required id="image"></label>
+<button id="install">开始升级</button></form>
+<progress id="progress" max="100" hidden></progress>
+<p id="upgrade-status" role="status"></p></section>
+<p>升级期间请保持供电，校验通过后设备会自动重启。</p></main>
+<script>
+const byId=id=>document.getElementById(id);
+const otaInfo=async()=>{
+  const r=await fetch('/api/ota',{cache:'no-store'});
+  if(!r.ok) throw new Error('无法读取固件信息');
+  const info=await r.json();
+  byId('version').textContent=info.version;
+  return info;
+};
+
+byId('upgrade').onsubmit=async event=>{
+  event.preventDefault();
+  const button=byId('install'), status=byId('upgrade-status'), file=byId('image').files[0];
+  button.disabled=true;
+  byId('progress').hidden=false;
+  byId('progress').value=0;
+  try {
+    const arm=await fetch('/api/ota/arm',{method:'POST',headers:{'X-StickS3':'1'}});
+    if(!arm.ok) throw new Error('当前无法启动升级，请稍后重试。');
+    const token=await arm.text();
+    status.textContent='开始上传…';
+    const body=new FormData(); body.append('firmware',file);
+    await new Promise((resolve,reject)=>{
+      const req=new XMLHttpRequest(); req.open('POST','/api/ota/upload');
+      req.setRequestHeader('X-StickS3','1'); req.setRequestHeader('X-Ota-Token',token);
+      req.setRequestHeader('X-Firmware-Size',String(file.size));
+      req.upload.onprogress=e=>{if(!e.lengthComputable)return;
+        const percent=Math.floor(e.loaded*100/e.total);
+        byId('progress').value=percent;
+        status.textContent=percent===100?'正在校验固件…':'上传中 '+percent+'%';};
+      req.onload=()=>req.status===200?resolve():reject(new Error('升级失败：'+req.responseText));
+      req.onerror=()=>reject(new Error('上传连接中断，请检查设备状态。'));
+      req.send(body);
+    });
+    status.textContent='固件已校验，设备正在重启。';
+    for(let i=0;i<30;i++){
+      await new Promise(resolve=>setTimeout(resolve,1500));
+      try{await otaInfo();location.reload();return;}catch(_){}
+    }
+    status.textContent='请重新打开设备管理页，查看当前版本。';
+  }catch(error){status.textContent=error.message;}finally{button.disabled=false;}
+};
+otaInfo().catch(()=>{byId('version').textContent='读取失败，请刷新重试';});
+</script></html>

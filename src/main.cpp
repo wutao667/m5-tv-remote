@@ -103,6 +103,35 @@ void blank() {
 
 }  // namespace
 
+void showUpdateProgress(int percent) {
+    illuminate();
+    auto& lcd = M5.Display;
+    if (percent <= 0 || percent >= 100) {
+        lcd.fillScreen(0x0842);
+        lcd.setFont(&fonts::efontCN_16);
+        lcd.setTextSize(1);
+        lcd.setTextColor(TFT_WHITE);
+        const char* title = "正在写入固件";
+        if (percent < 0) title = "升级失败";
+        if (percent == 100) title = "正在校验固件";
+        if (percent > 100) title = "升级成功，正在重启";
+        lcd.drawCenterString(title, 120, 12);
+        if (percent < 0) {
+            delay(1200);
+            return;
+        }
+        lcd.drawRoundRect(19, 97, 202, 12, 3, TFT_CYAN);
+    }
+    const int value = percent > 100 ? 100 : percent;
+    char text[8];
+    snprintf(text, sizeof(text), "%d%%", value);
+    lcd.fillRect(75, 43, 90, 36, 0x0842);
+    lcd.setTextSize(2);
+    lcd.setTextColor(TFT_CYAN);
+    lcd.drawCenterString(text, 120, 44);
+    lcd.fillRect(21, 99, value * 198 / 100, 8, TFT_CYAN);
+}
+
 void setup() {
     const auto cause = esp_sleep_get_wakeup_cause();
     const uint64_t wakeButtons = esp_sleep_get_ext1_wakeup_status();
@@ -110,8 +139,14 @@ void setup() {
     rtc_gpio_deinit(GPIO_NUM_12);
     Serial.begin(115200);
     M5.begin();
-    // Give the software restart gesture a window before hardware download mode.
-    M5.In_I2C.bitOn(pmicAddress, 0x49, 0x18, 100000);
+    // M5PM1 clears click flags unless an IRQ output is assigned.
+    constexpr uint8_t disableSingleReset = 0x01;
+    constexpr uint8_t downloadAfterFourSeconds = 0x18;
+    auto& pmic = M5.Power.M5pm1;
+    if (!pmic.setGPIOFunction(m5::M5PM1_Class::gpio1, m5::M5PM1_Class::irq)
+        || !M5.In_I2C.bitOn(pmicAddress, 0x49, disableSingleReset | downloadAfterFourSeconds, 100000)) {
+        Serial.println("BOOT key configuration failed");
+    }
     M5.BtnA.setHoldThresh(1500);
     M5.Display.setRotation(1);
     M5.Speaker.end();
@@ -148,7 +183,6 @@ void loop() {
         networkUntil = now + 90000;
     }
     pollBootRestart(now);
-    if (M5.BtnPWR.wasClicked() && timerOtaConfirmButton()) illuminate();
     if (M5.BtnB.wasReleased() || (wakeBHeld && digitalRead(12) == HIGH && !M5.BtnB.isPressed())) {
         if (!manualSleep) illuminate();
         if (M5.BtnB.wasReleaseFor(3000) || (wakeBHeld && now - wakeBStart >= 3000)) {

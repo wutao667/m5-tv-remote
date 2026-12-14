@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>执行记录 · 电视红外定时器</title>
+<style>
+body{background:#f6f9fc;color:#0a2540;font:16px/1.5 system-ui;margin:0}
+main{max-width:720px;margin:32px auto;padding:0 16px}
+a{color:#5549d6}h1{margin:16px 0 0}p,small{color:#425466}
+ol{padding:0;background:white;border-radius:14px}
+li{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:14px;border-bottom:1px solid #f6f9fc}
+time,small{display:block;font-variant-numeric:tabular-nums}
+strong{text-align:right;color:#5549d6}small{font-weight:400}
+@media(max-width:430px){time{font-size:14px}li{padding:12px 9px}}
+</style>
+<main><a href="/">← 返回管理页</a><h1>执行记录</h1>
+<p>最近 100 组成功发送的红外指令，按完成时间倒序排列。</p>
+<p id="status" role="status">正在读取…</p><ol></ol></main>
+<script>
+const statusLine=document.querySelector('#status');
+const list=document.querySelector('ol');
+const clock=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',dateStyle:'short',timeStyle:'medium',hour12:false});
+function render(entry){
+  const row=document.createElement('li');
+  const details=document.createElement('div');
+  const time=document.createElement('time');
+  time.textContent=entry.time?clock.format(entry.time*1000):'发送时未校时';
+  const source=document.createElement('small');
+  source.textContent=entry.manual?'手动 · B 键':'每日定时';
+  details.append(time,source);
+  const action=document.createElement('strong');
+  action.textContent=entry.key+' × '+entry.count;
+  if(entry.count>1){
+    const gap=document.createElement('small');
+    gap.textContent='间隔 '+entry.gap+' 秒';
+    action.append(gap);
+  }
+  row.append(details,action);
+  return row;
+}
+async function refresh(){
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),8000);
+  try{
+    const response=await fetch('/api/history',{cache:'no-store',signal:controller.signal});
+    if(!response.ok) throw new Error();
+    const entries=await response.json();
+    list.replaceChildren(...entries.map(render));
+    statusLine.textContent=entries.length?'':'暂无成功执行记录';
+  }catch{
+    statusLine.textContent='连接中断，正在重试…';
+  }finally{
+    clearTimeout(timeout);
+    setTimeout(refresh,3000);
+  }
+}
+refresh();
+</script></html>

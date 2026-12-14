@@ -10,8 +10,8 @@
 namespace {
 constexpr char kBoardPrefix[] = "STICKIR-OTA:" "sticks3-tv" ":";
 constexpr char kFirmwareIdentity[] = "STICKIR-OTA:" "sticks3-tv" ":" TIMER_VERSION;
-constexpr uint32_t kConfirmMs = 60000;
-enum class State { Idle, WaitingForButton, Armed, Uploading, Restarting };
+constexpr uint32_t kTokenLifetimeMs = 60000;
+enum class State { Idle, Armed, Uploading, Restarting };
 std::atomic<State> state{State::Idle};
 std::atomic<uint32_t> armedAt{0};
 char uploadToken[33]{};
@@ -19,8 +19,8 @@ char uploadToken[33]{};
 State currentState()
 {
     auto current = state.load();
-    if ((current == State::Armed || current == State::WaitingForButton) &&
-        millis() - armedAt.load() >= kConfirmMs) {
+    if ((current == State::Armed) &&
+        millis() - armedAt.load() >= kTokenLifetimeMs) {
         state.compare_exchange_strong(current, State::Idle);
         return state.load();
     }
@@ -32,6 +32,8 @@ struct Upload {
     const esp_partition_t* target = nullptr;
     size_t prefixBytes = 0;
     size_t written = 0;
+    size_t expected = 0;
+    unsigned percent = 0;
     bool matchesBoard = false;
     bool running = false;
     bool ended = false;
@@ -39,6 +41,7 @@ struct Upload {
 
     void fail(const char* message)
     {
+        if (state.load() == State::Uploading) showUpdateProgress(-1);
         if (running) {
             esp_ota_abort(handle);
             running = false;
@@ -69,19 +72,7 @@ const char* timerFirmwareVersion()
     return identity + sizeof(kBoardPrefix) - 1;
 }
 
-bool timerOtaConfirmButton()
-{
-    auto waiting = currentState();
-    if (waiting != State::WaitingForButton) {
-        return false;
-    }
-    armedAt.store(millis());
-    return state.compare_exchange_strong(waiting, State::Armed);
-}
-
 bool timerOtaActive() { return currentState() != State::Idle; }
-
-bool timerOtaWaiting() { return currentState() == State::WaitingForButton; }
 
 void timerOtaInstallRoutes(WebServer& server)
 {
@@ -99,11 +90,11 @@ void timerOtaInstallRoutes(WebServer& server)
     });
     server.on("/api/ota/arm", HTTP_POST, [&server] {
         if (server.header("X-StickS3") != "1") {
-            server.send(403, "text/plain", "Confirmation required");
+            server.send(403, "text/plain", "Missing request header");
             return;
         }
         if (currentState() != State::Idle || !esp_ota_get_next_update_partition(nullptr)) {
-            server.send(409, "text/plain", "OTA slot unavailable or confirmation pending");
+            server.send(409, "text/plain", "OTA slot unavailable or update pending");
             return;
         }
         uint8_t randomBytes[16];
@@ -112,7 +103,7 @@ void timerOtaInstallRoutes(WebServer& server)
             snprintf(uploadToken + 2 * i, 3, "%02x", randomBytes[i]);
         }
         armedAt.store(millis());
-        state.store(State::WaitingForButton);
+        state.store(State::Armed);
         server.sendHeader("Cache-Control", "no-store");
         server.send(200, "text/plain", uploadToken);
     });
@@ -124,6 +115,12 @@ void timerOtaInstallRoutes(WebServer& server)
             server.send(400, "text/plain", error);
             return;
         }
+        if (upload.written != upload.expected) {
+            upload.fail("Incomplete firmware");
+            server.send(400, "text/plain", upload.error);
+            return;
+        }
+        showUpdateProgress(100);
         upload.running = false;
         if (esp_ota_end(upload.handle) != ESP_OK ||
             
@@ -132,9 +129,10 @@ void timerOtaInstallRoutes(WebServer& server)
             server.send(400, "text/plain", upload.error);
             return;
         }
+        showUpdateProgress(101);
         state.store(State::Restarting);
         server.send(200, "text/plain", "Firmware verified, restarting");
-        delay(350);
+        delay(900);
         ESP.restart();
     }, [&server] {
         auto& part = server.upload();
@@ -158,7 +156,14 @@ void timerOtaInstallRoutes(WebServer& server)
                     upload.fail("OTA slot is busy");
                     return;
                 }
+                const long bytes = server.header("X-Firmware-Size").toInt();
+                if (bytes <= 0 || size_t(bytes) > upload.target->size) {
+                    upload.fail("Invalid firmware size");
+                    return;
+                }
+                upload.expected = bytes;
                 state.store(State::Uploading);
+                showUpdateProgress(0);
                 if (esp_ota_begin(upload.target, OTA_SIZE_UNKNOWN, &upload.handle) != ESP_OK) {
                     upload.fail("Cannot open OTA slot");
                     return;
@@ -169,13 +174,18 @@ void timerOtaInstallRoutes(WebServer& server)
             }
             case UPLOAD_FILE_WRITE:
                 if (upload.running) {
-                    if (part.currentSize > upload.target->size - upload.written ||
+                    if (part.currentSize > upload.expected - upload.written ||
                         esp_ota_write(upload.handle, part.buf, part.currentSize) != ESP_OK) {
                         upload.fail("Image too large or write failed");
                         return;
                     }
                     upload.written += part.currentSize;
                     upload.scan(part.buf, part.currentSize);
+                    const unsigned percent = upload.written * 100 / upload.expected;
+                    if (percent != upload.percent && percent < 100) {
+                        upload.percent = percent;
+                        showUpdateProgress(percent);
+                    }
                 }
                 break;
             case UPLOAD_FILE_END:
