@@ -12,6 +12,10 @@ input{border:1px dashed #b3bfd4;padding:14px;border-radius:10px}
 button,input::file-selector-button{background:#5549d6;color:white;border:0;padding:12px;border-radius:8px;cursor:pointer}
 input::file-selector-button{background:#eef0ff;color:#4438bd;margin-right:10px}
 button:disabled{opacity:.6}progress{height:9px}p:empty,[hidden]{display:none}
+nav{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:24px}
+nav a{display:flex;align-items:center;justify-content:center;min-height:48px;background:white;border:1px solid #dce4ee;border-radius:10px;text-decoration:none;font-weight:600}
+nav a:hover,nav a:focus-visible{border-color:#5549d6;background:#eef0ff}
+@media(max-width:380px){nav{grid-template-columns:1fr}}
 </style>
 <main><a href="/">← 返回管理页</a><h1>固件升级</h1>
 <p>当前版本 <strong id="version">读取中…</strong></p>
@@ -20,7 +24,11 @@ button:disabled{opacity:.6}progress{height:9px}p:empty,[hidden]{display:none}
 <button id="install">开始升级</button></form>
 <progress id="progress" max="100" hidden></progress>
 <p id="upgrade-status" role="status"></p></section>
-<p>升级期间请保持供电，校验通过后设备会自动重启。</p></main>
+<p>升级期间请保持供电，校验通过后设备会自动重启。</p>
+<nav aria-label="GitHub 项目资源">
+  <a href="https://github.com/wutao667/m5-tv-remote" target="_blank" rel="noopener noreferrer">GitHub 项目主页 ↗</a>
+  <a href="https://github.com/wutao667/m5-tv-remote/releases/latest/download/firmware.bin" target="_blank" rel="noopener noreferrer">下载最新固件 ↓</a>
+</nav></main>
 <script>
 const byId=id=>document.getElementById(id);
 const otaInfo=async()=>{
